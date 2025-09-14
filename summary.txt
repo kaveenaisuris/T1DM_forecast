@@ -1,0 +1,109 @@
+Got it! Here’s a tight, no-code, single-file-safe plan that covers a–e and adds heart_rate to Ohio (saved to disk), while keeping your impulse rules, LOSO, targets, conformal intervals, ablations, and attributions.
+________________________________________
+0) Updated schema, cadence, rounding, impulses
+•	Saved schema (order; 5-min grid):
+[dates, glucose_level, heart_rate, basal, meal, bolus, glucose_diff]
+•	Units: glucose mg/dL; heart_rate bpm; basal U/hr; meal g; bolus U.
+•	Windows: X = [5,10,15,20,25,30]; y = [35,40,45,50,55,60].
+•	Impulses (never-all-zero): do not interpolate meal/bolus; snap-and-sum to nearest 5-min bin; 0 only if no event.
+•	Cleaning: enforce exact 5-min grid; CGM interpolate only if gap ≤ 25 min; basal ffill; drop CGM==0; glucose_diff = g(t)−g(t−5) and keep negatives.
+•	Rounding: after all conversions → 2-dp for heart_rate, basal, meal, bolus, glucose_diff, predictions, metrics; glucose_level stays integer.
+________________________________________
+1) Preprocess (save CSVs)
+1.1 src/preprocess_ohio.py (training)
+•	Parse: glucose_level, basal, temp_basal, bolus; ignore <meal> table.
+•	Bolus: dose (U) at ts_begin.
+•	Meal: bwz_carb_input (g) at same timestamp (missing→0).
+•	Temp basal: if total units → convert to rate = total/hrs across interval; else treat as U/hr; then drop temp_basal.
+•	Snap-and-sum meal/bolus to 5-min bins.
+•	Heart rate (new column):
+o	If Ohio has HR @5-min → clamp outliers (30–220 bpm) then use.
+o	If not available → write heart_rate = 0.00 for every row (explicit zeros).
+•	Grid/round: enforce 5-min grid; CGM ≤25 min interpolate; basal ffill; compute glucose_diff; round per rules.
+•	Save: per-subject (optional) → datasets/ohio/<subj>.csv; unified → datasets/ohio_all_5min.csv (now 7 columns incl. HR).
+•	Guardrails print: counts meal>0 / bolus>0; basal median; HR coverage (0% or 100%); sample non-zero row.
+1.2 src/preprocess_hupa.py (testing)
+•	Map to [dates, glucose_level, heart_rate, basal, meal, bolus].
+•	Units: if median(basal)<1 → ×60 (U/min→U/hr); if meal looks like exchanges (max ≤12) → ×10 to grams.
+•	Heart_rate: already 5-min → no interpolation; clamp outliers 30–220 bpm.
+•	Snap-and-sum impulses; enforce grid; CGM ≤25 min interpolate; basal ffill; compute glucose_diff; round.
+•	Save cleaned: datasets/hupa_clean/<name>.csv (7 columns incl. HR).
+•	6-row segments for website: write datasets/hupa_segments_30min/<name>__t0=<YYYY-mm-dd_HH-MM>.csv (same 7-col schema); print if basal×60 applied; assert meal or bolus present.
+________________________________________
+2) Windowing (src/windowing.py)
+•	X features per step: [glucose_level, heart_rate, basal, meal, bolus] → shape (N,6,5).
+•	y: glucose at [35..60] → (N,6).
+•	Strict contiguity checks; attach subject IDs for LOSO.
+________________________________________
+3) Models & training (src/train.py)
+•	Two passes for accuracy:
+A) BEFORE = raw impulses + HR (the 5 base channels).
+B) AFTER = COB/IOB spreading (compute in-memory from meal/bolus with fixed kernels: carbs 2.5–4 h, insulin 4–6 h, peak ~60–75 min) + HR. (Either concat COB/IOB to the 5 base channels or replace meal/bolus via a toggle.)
+•	Architectures: LSTM, GRU, and HYBRID (parallel LSTM + GRU → fuse → attention → Dense(6)).
+•	Scaler: fit on train folds only for the actual inputs of that pass; save models/feature_scaler.pkl.
+•	Protocol: LOSO on Ohio (12 subjects); EarlyStopping(patience=5, restore_best_weights, min-epoch floor ≥10); MSE, Adam(1e-3), batch 128, ≤50 epochs.
+•	Save models:
+o	A: lstm_forecaster.h5, gru_forecaster.h5, hybrid_forecaster.h5
+o	B: lstm_forecaster_after.h5, gru_forecaster_after.h5, hybrid_forecaster_after.h5
+________________________________________
+4) Evaluation & targets (src/eval.py)
+•	External test: HUPA (cleaned 7-col CSVs).
+•	Model types: LSTM, GRU, HYBRID(LSTM+GRU), and ENSEMBLE 
+•	Metrics (2-dp): RMSE@30-60min; Mean RMSE(30..60); MARD(30..60); Clarke A/B.
+•	Targets: RMSE@30 ≤ 10.16,RMSE@60 ≤ 10.65, MARD ≤ 8%, Clarke A+B ≥ 95%. Also report RMSE@30, RMSE@60; include your internal Ohio RMSE@30 table for context.
+•	Conformal intervals: split-conformal from LOSO residuals → 90%/95% bands; report empirical coverage on HUPA.
+•	Outputs:
+o	reports/hupa_eval_metrics.csv (columns include modelset = A/B and model_type = LSTM/GRU/HYBRID/ENSEMBLE)
+o	reports/hupa_eval_summary.csv (target pass/-fail, notes).
+•	Drafts (you asked for both): choose 4 HUPA windows and save paired plots:
+o	reports/sample_plots/<file>__draft_A.png (BEFORE)
+o	reports/sample_plots/<file>__draft_B.png (AFTER)
+Each shows true 0–30 + preds 35–60, divider at 30, small 6-cell table (2-dp), conformal bands, and a note if basal×60 applied.
+________________________________________
+5) Website (src/app.py)
+•	Upload (strict 7-col schema): [dates, glucose_level, heart_rate, basal, meal, bolus] (6 rows for [5..30]).
+If HR missing in an upload, accept and set heart_rate=0.00 with a banner.
+•	Predict: scale with saved scaler; shape (1,6,5); run A/B for LSTM/GRU/HYBRID; also ENSEMBLE; show conformal bands.
+•	Accuracy (if GT found): show RMSE@30, RMSE@60, Mean(30.60) (2-dp).
+•	Downloads: PNG + CSV (2-dp; CGM int if present).
+________________________________________
+6) Ablations (to satisfy part d)
+Run and record (2-dp):
+•	CHO/IOB encoding: OFF (A) vs ON (B).
+•	Time-lag features: add optional glucose_diff, rolling mean/slope of CGM, HR deltas (computed in-memory, not saved).
+•	Context length: 4 vs 6 vs 8 steps.
+•	Scaler: Standard vs Robust.
+•	Model type: LSTM vs GRU vs HYBRID(LSTM+GRU) vs ENSEMBLE.
+•	HR toggle (optional): zero-out HR at runtime to quantify its benefit.
+________________________________________
+7) Attributions (to satisfy part e)
+•	Attention heatmaps per horizon (aggregate across samples) highlighting which timesteps/features (CGM, HR, basal, meal/bolus/COB/IOB) the model focuses on.
+•	SHAP (small sampled set) for the best model to confirm reliance on recent CGM trend and physiologically plausible post-meal/bolus/HR segments. (Compute in-memory; no new files.)
+________________________________________
+Run order (repeatable)
+1.	preprocess_ohio.py → datasets/ohio_all_5min.csv (7 cols incl. heart_rate)
+2.	preprocess_hupa.py → datasets/hupa_clean/* + datasets/hupa_segments_30min/* (7 cols)
+3.	windowing.py (X: 5 channels incl. HR; y: 6 steps)
+4.	train.py (A: raw; B: COB/IOB) for LSTM/GRU/HYBRID; save scaler + models
+5.	eval.py (HUPA metrics, targets, conformal, 4 paired drafts; also ENSEMBLE)
+6.	app.py (upload 6-row segment → A/B + model selector → draft + accuracy)
+________________________________________
+What you asked, explicitly confirmed
+•	✅ Ohio CSVs now include heart_rate (real HR if available; else 0.00 per row).
+•	✅ HUPA CSVs include heart_rate at 5-min (cleaned & clamped).
+•	✅ Attention-based RNN (GRU/LSTM + HYBRID) ingests CGM + HR + insulin + CHO, with COB/IOB in the AFTER pass.
+•	✅ LOSO on Ohio, external HUPA validation.
+•	✅ Targets & conformal coverage reported.
+•	✅ Ablations (CHO/IOB, time-lags, context, scaler, model type, HR).
+•	✅ Attributions (attention + optional SHAP).
+•	✅ Drafts & accuracy BEFORE vs AFTER saved for 4 samples.
+If you want, I can compress this into short TODO banners to paste at the top of each script so it’s impossible to miss any step.
+
+
+Research aim
+Glucose Forecasting:
+a. Develop an attention-based RNN model (GRU/LSTM), hybrit(lstm+gru) that ingests CGM, recent CHO/IOB, and contextual signals (e.g. heart rate, activity).
+b. Train using leave-one-subject-out (LOSO) on OhioT1DM data and externally validate on the independent HUPA dataset to test generalization.
+c. Target significant error reduction for 30–60 min horizons and produce calibrated forecast intervals (quantified via methods like conformal prediction).
+d. Perform ablation studies on CHO/IOB encoding and time-lag features to identify important inputs.
+e. Compute input attributions (e.g. attention weights, SHAP) to verify the model relies on recent CGM trends and physiologically plausible meal/insulin segments.
